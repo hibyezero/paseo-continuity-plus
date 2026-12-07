@@ -1,5 +1,5 @@
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   displayPath,
@@ -8,9 +8,13 @@ import {
   redact,
   renderTranscript,
 } from "./serialize";
+import {
+  assertSafeTargetFile,
+  ensureSafeStorageDir,
+  ensureStorageGitignore,
+} from "./storage-guard";
 import { lastAssistantText, latestTurnItems, userMessages } from "./timeline";
 
-const CONTINUITY_DIR = ".paseo/continuity-plus";
 const CHECKPOINTS_SUBDIR = "checkpoints";
 const LATEST_FILE = "LATEST.md";
 
@@ -148,15 +152,18 @@ export function renderCheckpointMarkdown(input: CheckpointInput): string {
 }
 
 async function atomicWriteUtf8(targetPath: string, content: string): Promise<void> {
+  await assertSafeTargetFile(targetPath);
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  await writeFile(tmpPath, content, "utf8");
+  await writeFile(tmpPath, content, { encoding: "utf8", flag: "wx" });
   try {
+    await assertSafeTargetFile(targetPath);
     await rename(tmpPath, targetPath);
   } catch (err: unknown) {
     // Windows rename over existing file can occasionally throw EPERM/EACCES under antivirus or handle races.
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "EPERM" || code === "EACCES" || code === "EEXIST") {
       try {
+        await assertSafeTargetFile(targetPath);
         await writeFile(targetPath, content, "utf8");
         return;
       } finally {
@@ -249,12 +256,9 @@ export async function writeAutoCheckpoint(input: CheckpointInput): Promise<Check
   }
   const nowMs = input.now ?? Date.now();
   return enqueueForCwd(input.cwd, async () => {
-    const baseDir = join(input.cwd, CONTINUITY_DIR);
-    const checkpointsDir = join(baseDir, CHECKPOINTS_SUBDIR);
-    await mkdir(checkpointsDir, { recursive: true });
-    await writeFile(join(baseDir, ".gitignore"), "*\n", { flag: "wx" }).catch((err: unknown) => {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-    });
+    const baseDir = await ensureSafeStorageDir(input.cwd);
+    const checkpointsDir = await ensureSafeStorageDir(input.cwd, [CHECKPOINTS_SUBDIR]);
+    await ensureStorageGitignore(baseDir);
 
     const safeId = sanitizeAgentId(input.agentId);
     const checkpointPath = join(checkpointsDir, `${safeId}.md`);

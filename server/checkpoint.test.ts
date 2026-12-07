@@ -1,8 +1,10 @@
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+
+const DIR_LINK_TYPE = process.platform === "win32" ? "junction" : "dir";
 import {
   renderCheckpointMarkdown,
   sanitizeAgentId,
@@ -216,5 +218,74 @@ describe("writeAutoCheckpoint", () => {
     const latest = await readFile(join(cwd, ".paseo", "continuity-plus", "LATEST.md"), "utf8");
     expect(latest).toContain("Race 1");
     expect(latest).toContain("Race 2");
+  });
+
+  it("preserves an existing .gitignore file", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "continuity-ckpt-ignore-"));
+    directories.push(cwd);
+    const baseDir = join(cwd, ".paseo", "continuity-plus");
+    await mkdir(baseDir, { recursive: true });
+    const customIgnore = "# keep me\ncheckpoints/\n";
+    await writeFile(join(baseDir, ".gitignore"), customIgnore, "utf8");
+
+    const res = await writeAutoCheckpoint({
+      agentId: "agent-ignore",
+      provider: "p1",
+      cwd,
+      title: "Keep ignore",
+      turnCount: 2,
+      outcomeKind: "completed",
+      timeline: sampleTimeline(),
+    });
+    expect(res.written).toBe(true);
+    expect(await readFile(join(baseDir, ".gitignore"), "utf8")).toBe(customIgnore);
+  });
+
+  it("rejects linked checkpoints directory before writing anything outside workspace", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "continuity-ckpt-link-ws-"));
+    const outside = await mkdtemp(join(tmpdir(), "continuity-ckpt-link-out-"));
+    directories.push(cwd, outside);
+
+    const baseDir = join(cwd, ".paseo", "continuity-plus");
+    await mkdir(baseDir, { recursive: true });
+    await symlink(outside, join(baseDir, "checkpoints"), DIR_LINK_TYPE);
+
+    await expect(
+      writeAutoCheckpoint({
+        agentId: "agent-linked",
+        provider: "p1",
+        cwd,
+        title: "Linked checkpoints",
+        turnCount: 2,
+        outcomeKind: "completed",
+        timeline: sampleTimeline(),
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    expect(await readdir(outside)).toEqual([]);
+    await expect(readFile(join(baseDir, "LATEST.md"), "utf8")).rejects.toThrow();
+  });
+
+  it("rejects linked .paseo/continuity-plus directory before writing anything outside workspace", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "continuity-ckpt-base-ws-"));
+    const outside = await mkdtemp(join(tmpdir(), "continuity-ckpt-base-out-"));
+    directories.push(cwd, outside);
+
+    await mkdir(join(cwd, ".paseo"), { recursive: true });
+    await symlink(outside, join(cwd, ".paseo", "continuity-plus"), DIR_LINK_TYPE);
+
+    await expect(
+      writeAutoCheckpoint({
+        agentId: "agent-linked-base",
+        provider: "p1",
+        cwd,
+        title: "Linked base",
+        turnCount: 2,
+        outcomeKind: "completed",
+        timeline: sampleTimeline(),
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    expect(await readdir(outside)).toEqual([]);
   });
 });

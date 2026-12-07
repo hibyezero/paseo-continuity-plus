@@ -1,6 +1,7 @@
 import type { AgentTimelineItem, ToolCallDetail } from "@getpaseo/protocol/agent-types";
-import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { assertSafeTargetFile, ensureSafeStorageDir, ensureStorageGitignore } from "./storage-guard";
 import type { SessionHealth } from "../shared/contracts";
 import {
   estimateTokensFromChars,
@@ -22,7 +23,6 @@ const IMAGE_BASE64_EQUIVALENT_CHARS = 6_000;
 const SUB_AGENT_LOG_TAIL_CHARS = 4_000;
 const MAX_WALK_DEPTH = 20;
 const SHADOW_LOG_MAX_BYTES = 256 * 1024;
-const CONTINUITY_DIR = ".paseo/continuity-plus";
 const SHADOW_LOG_FILE = "shadow-health.jsonl";
 
 // Restrict to base64 alphabet + line breaks only (never spaces) so surrounding prose is never swallowed.
@@ -180,12 +180,10 @@ export function buildShadowHealthEntry(
 /** Appends one shadow comparison JSONL record under `.paseo/continuity-plus/shadow-health.jsonl` (only called when PASEO_CONTINUITY_DEBUG_SHADOW=1). */
 export async function appendShadowHealthLog(cwd: string, entry: ShadowHealthEntry): Promise<string> {
   return enqueueShadowWrite(cwd, async () => {
-    const dir = join(cwd, CONTINUITY_DIR);
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }).catch((err: unknown) => {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-    });
+    const dir = await ensureSafeStorageDir(cwd);
+    await ensureStorageGitignore(dir);
     const file = join(dir, SHADOW_LOG_FILE);
+    await assertSafeTargetFile(file);
     let line = `${JSON.stringify(entry)}\n`;
     if (Buffer.byteLength(line, "utf8") > SHADOW_LOG_MAX_BYTES) {
       const compact = {
