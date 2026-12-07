@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "../shared/settings";
-import { summarizeTimeline } from "./summarize";
+import { pickLowestThinkingOptionId, summarizeTimeline } from "./summarize";
 
 const agent = { id: "a1", workspaceId: "w1", cwd: "/tmp/p" };
 const meta = { fromAgentId: "a1", fromProvider: "codex", cwd: "/tmp/p", reason: "manual" as const, evidence: "" };
@@ -10,9 +10,28 @@ const enabled = {
   summary: { ...DEFAULT_SETTINGS.summary, enabled: true, provider: "ollama", model: "qwen" },
 };
 
-function fakePaseo(result: object, archive = vi.fn(async () => ({}))) {
-  const create = vi.fn(async (_opts?: { prompt: string }) => ({ waitForFinish: async () => result, archive }));
-  return { paseo: { workspaces: { ref: () => ({ agents: { create } }) } } as never, create, archive };
+function fakePaseo(
+  result: object,
+  options?: {
+    archive?: ReturnType<typeof vi.fn>;
+    providers?: Record<string, unknown>;
+  },
+) {
+  const archive = options?.archive ?? vi.fn(async () => ({}));
+  const create = vi.fn(
+    async (_opts?: { config?: Record<string, unknown>; prompt: string }) => ({
+      waitForFinish: async () => result,
+      archive,
+    }),
+  );
+  return {
+    paseo: {
+      workspaces: { ref: () => ({ agents: { create } }) },
+      ...(options?.providers ? { providers: options.providers } : {}),
+    } as never,
+    create,
+    archive,
+  };
 }
 
 describe("summarizeTimeline", () => {
@@ -54,7 +73,112 @@ describe("summarizeTimeline", () => {
     const call = create.mock.calls[0]?.[0];
     expect(call?.prompt).not.toContain("Under 800 words");
     expect(call?.prompt).toContain("do NOT drop key findings");
+    expect(call?.prompt).toContain("1–2 turns will be attached verbatim");
+    expect(call?.prompt).toContain("400–1,200");
     // Input budget 55k should not be squeezed below 30k by single-read cap.
     expect(call?.prompt.length).toBeGreaterThan(35_000);
+  });
+
+  it("picks the lowest thinking option via providers.list() (minimal over low/high)", async () => {
+    const { paseo, create } = fakePaseo(
+      { status: "idle", lastMessage: "Fast summary" },
+      {
+        providers: {
+          list: vi.fn(async () => ({
+            providers: [
+              {
+                provider: "ollama",
+                models: [
+                  {
+                    id: "qwen",
+                    thinkingOptions: [
+                      { id: "high" },
+                      { id: "medium" },
+                      { id: "low" },
+                      { id: "minimal" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          })),
+        },
+      },
+    );
+    const result = await summarizeTimeline(paseo, enabled, agent, timeline, meta);
+    expect(result?.text).toBe("Fast summary");
+    expect(create.mock.calls[0]?.[0]?.config?.thinkingOptionId).toBe("minimal");
+  });
+
+  it("picks low thinking option via providers.snapshot() when providers.list() is absent", async () => {
+    const { paseo, create } = fakePaseo(
+      { status: "idle", lastMessage: "Snapshot summary" },
+      {
+        providers: {
+          snapshot: vi.fn(async () => ({
+            entries: [
+              {
+                provider: "ollama",
+                models: [
+                  {
+                    id: "qwen",
+                    thinkingOptions: [{ id: "high" }, { id: "low" }],
+                  },
+                ],
+              },
+            ],
+          })),
+        },
+      },
+    );
+    const result = await summarizeTimeline(paseo, enabled, agent, timeline, meta);
+    expect(result?.text).toBe("Snapshot summary");
+    expect(create.mock.calls[0]?.[0]?.config?.thinkingOptionId).toBe("low");
+  });
+
+  it("degrades gracefully when providers.list() throws or returns only high thinking options", async () => {
+    const throwing = fakePaseo(
+      { status: "idle", lastMessage: "Still works" },
+      {
+        providers: {
+          list: vi.fn(async () => {
+            throw new Error("daemon busy");
+          }),
+        },
+      },
+    );
+    const res1 = await summarizeTimeline(throwing.paseo, enabled, agent, timeline, meta);
+    expect(res1?.text).toBe("Still works");
+    expect(throwing.create.mock.calls[0]?.[0]?.config).not.toHaveProperty("thinkingOptionId");
+
+    const highOnly = fakePaseo(
+      { status: "idle", lastMessage: "No low tier" },
+      {
+        providers: {
+          list: vi.fn(async () => ({
+            providers: [
+              {
+                provider: "ollama",
+                models: [{ id: "qwen", thinkingOptions: [{ id: "medium" }, { id: "high" }] }],
+              },
+            ],
+          })),
+        },
+      },
+    );
+    const res2 = await summarizeTimeline(highOnly.paseo, enabled, agent, timeline, meta);
+    expect(res2?.text).toBe("No low tier");
+    expect(highOnly.create.mock.calls[0]?.[0]?.config).not.toHaveProperty("thinkingOptionId");
+  });
+});
+
+describe("pickLowestThinkingOptionId", () => {
+  it("orders off > none > minimal > lowest > low and ignores medium/high", () => {
+    expect(pickLowestThinkingOptionId([{ id: "low" }, { id: "off" }, { id: "minimal" }])).toBe("off");
+    expect(pickLowestThinkingOptionId([{ id: "low" }, { id: "none" }])).toBe("none");
+    expect(pickLowestThinkingOptionId([{ id: "high" }, { id: "lowest" }, { id: "low" }])).toBe("lowest");
+    expect(pickLowestThinkingOptionId([{ id: "effort_low" }, { id: "effort_high" }])).toBe("effort_low");
+    expect(pickLowestThinkingOptionId([{ id: "medium" }, { id: "high" }])).toBeUndefined();
+    expect(pickLowestThinkingOptionId([])).toBeUndefined();
   });
 });

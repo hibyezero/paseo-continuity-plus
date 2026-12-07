@@ -31,25 +31,52 @@ export const TransitionCardSchema = z.object({
 });
 export type TransitionCard = z.output<typeof TransitionCardSchema>;
 
+export const ManualFailoverResultSchema = z.object({
+  status: z.enum(["created", "failed", "exhausted", "halted", "skipped"]),
+  newAgentId: z.string().nullable(),
+  message: z.string(),
+});
+export type ManualFailoverResult = z.output<typeof ManualFailoverResultSchema>;
+
+export const FailoverNowInputSchema = z.object({
+  agentId: z.string().min(1),
+  /** Provider to continue on; omitted picks the next ready provider in the chain. */
+  targetProvider: z.string().min(1).optional(),
+  /**
+   * Manual only. Open the successor on the current provider and model.
+   * Automatic quota / rate-limit failover ignores this and never stays on the same provider.
+   */
+  sameProvider: z.boolean().optional(),
+  /** "file" writes a compacted handoff file and points the successor at it. */
+  handoff: z.enum(["inline", "file"]).optional(),
+});
+export type FailoverNowInput = z.input<typeof FailoverNowInputSchema>;
+
+export const FailoverNowOutputSchema = z.object({
+  status: z.enum(["started", "created", "failed", "exhausted", "halted", "skipped"]),
+  newAgentId: z.string().nullable(),
+  message: z.string(),
+});
+export type FailoverNowOutput = z.output<typeof FailoverNowOutputSchema>;
+
 export const failoverNowRpc = defineRpc({
   name: "continuity-plus.failover-now",
+  input: FailoverNowInputSchema,
+  output: FailoverNowOutputSchema,
+});
+
+export const FailoverStatusSchema = z.object({
+  phase: z.enum(["idle", "running", "done"]),
+  result: ManualFailoverResultSchema.nullable(),
+});
+export type FailoverStatus = z.output<typeof FailoverStatusSchema>;
+
+export const getFailoverStatusRpc = defineRpc({
+  name: "continuity-plus.failover-status",
   input: z.object({
     agentId: z.string().min(1),
-    /** Provider to continue on; omitted picks the next ready provider in the chain. */
-    targetProvider: z.string().min(1).optional(),
-    /**
-     * Manual only. Open the successor on the current provider and model.
-     * Automatic quota / rate-limit failover ignores this and never stays on the same provider.
-     */
-    sameProvider: z.boolean().optional(),
-    /** "file" writes a compacted handoff file and points the successor at it. */
-    handoff: z.enum(["inline", "file"]).optional(),
   }),
-  output: z.object({
-    status: z.enum(["created", "failed", "exhausted", "halted", "skipped"]),
-    newAgentId: z.string().nullable(),
-    message: z.string(),
-  }),
+  output: FailoverStatusSchema,
 });
 
 export const SessionHealthSchema = z.object({

@@ -1,12 +1,13 @@
 import { type PluginAgentPanelProps, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
-import { failoverNowRpc } from "../shared/contracts";
+import { failoverNowRpc, getFailoverStatusRpc } from "../shared/contracts";
 import { t } from "../shared/i18n";
 import { LABEL, providerBadge } from "../shared/labels";
 import { subscribeAgentJump } from "./agent-jump";
 import { useLocale } from "./locale-store";
+import { runManualFailoverAndWait } from "./wait-failover";
 
 interface ChainRow {
   id: string;
@@ -22,8 +23,17 @@ export function ChainPanel({ agentId, theme, layout, navigation }: PluginAgentPa
   const paseo = usePaseo();
   const locale = useLocale();
   const rpc = useRpc(failoverNowRpc);
+  const readFailoverStatus = useRpc(getFailoverStatusRpc);
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, [agentId]);
 
   useEffect(() => {
     return subscribeAgentJump((nextAgentId) => {
@@ -63,19 +73,32 @@ export function ChainPanel({ agentId, theme, layout, navigation }: PluginAgentPa
   });
 
   const handleSwitch = async () => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
     setSwitching(true);
     setSwitchError(null);
     try {
-      const result = await rpc({ agentId });
+      const result = await runManualFailoverAndWait({
+        input: { agentId },
+        start: rpc,
+        pollStatus: readFailoverStatus,
+        signal: controller.signal,
+      });
+      if (!result || controller.signal.aborted) return;
       if (result.status === "created" && result.newAgentId && navigation) {
         navigation.openAgent({ agentId: result.newAgentId });
       } else if (result.status !== "created") {
         setSwitchError(result.message);
       }
     } catch (err: any) {
-      setSwitchError(err?.message ?? String(err));
+      if (!controller.signal.aborted) {
+        setSwitchError(err?.message ?? String(err));
+      }
     } finally {
-      setSwitching(false);
+      if (!controller.signal.aborted) {
+        setSwitching(false);
+      }
     }
   };
 
@@ -128,6 +151,9 @@ export function ChainPanel({ agentId, theme, layout, navigation }: PluginAgentPa
             <Text style={styles.buttonText}>{t(locale, "chainPanel.switchNow")}</Text>
           )}
         </Pressable>
+        {switching ? (
+          <Text style={styles.muted}>{t(locale, "popover.handoffInProgress")}</Text>
+        ) : null}
         {switchError ? <Text style={styles.errorText}>{switchError}</Text> : null}
       </View>
       {chain.isPending ? <Text style={styles.muted}>{t(locale, "common.loading")}</Text> : null}

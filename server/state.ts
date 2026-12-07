@@ -1,8 +1,15 @@
-import type { SessionHealth } from "../shared/contracts";
+import type { FailoverStatus, ManualFailoverResult, SessionHealth } from "../shared/contracts";
 import { providerIdOf } from "../shared/labels";
 import { GLOBAL_WINDOW_MS } from "./chain";
 
 export const SESSION_FAILURE_TTL_MS = 10 * 60_000;
+export const MANUAL_JOB_TTL_MS = 10 * 60_000;
+
+interface ManualJobRecord {
+  phase: "running" | "done";
+  result: ManualFailoverResult | null;
+  updatedAt: number;
+}
 
 /**
  * In-memory failover state for one plugin process. Lost on reload or daemon
@@ -19,6 +26,8 @@ export class ContinuityState {
   private readonly sessions = new Map<string, SessionHealth>();
   /** Negative cache for agents whose timeline fetch failed (epoch ms until expiry). */
   private readonly sessionFailures = new Map<string, number>();
+  /** In-memory tracking for detached manual handoff jobs. */
+  private readonly manualJobs = new Map<string, ManualJobRecord>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -115,6 +124,46 @@ export class ContinuityState {
       return false;
     }
     return true;
+  }
+
+  private pruneManualJobs(ttlMs = MANUAL_JOB_TTL_MS): void {
+    const cutoff = this.now() - ttlMs;
+    for (const [agentId, record] of this.manualJobs) {
+      if (record.updatedAt <= cutoff) {
+        this.manualJobs.delete(agentId);
+      }
+    }
+  }
+
+  startManualJob(agentId: string, ttlMs = MANUAL_JOB_TTL_MS): void {
+    this.pruneManualJobs(ttlMs);
+    this.manualJobs.set(agentId, {
+      phase: "running",
+      result: null,
+      updatedAt: this.now(),
+    });
+  }
+
+  finishManualJob(
+    agentId: string,
+    result: ManualFailoverResult,
+    ttlMs = MANUAL_JOB_TTL_MS,
+  ): void {
+    this.pruneManualJobs(ttlMs);
+    this.manualJobs.set(agentId, {
+      phase: "done",
+      result,
+      updatedAt: this.now(),
+    });
+  }
+
+  getManualJob(agentId: string, ttlMs = MANUAL_JOB_TTL_MS): FailoverStatus {
+    this.pruneManualJobs(ttlMs);
+    const record = this.manualJobs.get(agentId);
+    if (!record) {
+      return { phase: "idle", result: null };
+    }
+    return { phase: record.phase, result: record.result };
   }
 }
 

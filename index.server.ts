@@ -1,8 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   failoverNowRpc,
+  getFailoverStatusRpc,
   getSessionHealthRpc,
   getSettingsRpc,
+  type FailoverNowOutput,
+  type FailoverStatus,
   type SessionHealth,
 } from "./shared/contracts";
 import { providerIdOf } from "./shared/labels";
@@ -18,7 +21,6 @@ import {
   runFailover,
   sessionHealthFromTimeline,
   shouldClaimSourceAgent,
-  type FailoverResult,
 } from "./server/failover";
 import { writeAutoCheckpoint } from "./server/checkpoint";
 import {
@@ -193,13 +195,18 @@ export default function contribute(server: PluginServerContext) {
     },
   );
 
-  server.handle(failoverNowRpc, async ({ agentId, targetProvider, handoff, sameProvider }, { paseo }): Promise<FailoverResult> => {
+  server.handle(getFailoverStatusRpc, async ({ agentId }): Promise<FailoverStatus> => {
+    return state.getManualJob(agentId);
+  });
+
+  server.handle(failoverNowRpc, async ({ agentId, targetProvider, handoff, sameProvider }, { paseo }): Promise<FailoverNowOutput> => {
     if (state.isInFlight(agentId)) {
       return { status: "skipped", newAgentId: null, message: "Failover is already in progress for this agent." };
     }
     if (!state.startInFlight(agentId)) {
       return { status: "skipped", newAgentId: null, message: "Failover is already in progress for this agent." };
     }
+    let handedOff = false;
     try {
       const handle = paseo.agents.ref(agentId);
       const refreshed = await handle.refresh();
@@ -220,31 +227,51 @@ export default function contribute(server: PluginServerContext) {
           message: "Configure at least two providers in the fallback chain.",
         };
       }
-      const timeline = await loadTimeline(paseo, agentId);
-      const result = await runFailover(paseo, settings, state, {
-        agent: {
-          id: agent.id,
-          workspaceId: agent.workspaceId ?? null,
-          provider: agent.provider,
-          cwd: agent.cwd,
-          title: agent.title,
-        },
-        turnId: null,
-        timeline: timeline.items,
-        reason: "manual",
-        evidence: "",
-        ...(same ? { sameProvider: true } : {}),
-        ...(targetProvider ? { targetProvider } : {}),
-        ...(handoff ? { handoff } : {}),
-      });
-      if (shouldClaimSourceAgent(result.status, same)) {
-        state.claim(agentId);
-      }
-      return result;
+      const runSettings = settings;
+      state.startManualJob(agentId);
+      handedOff = true;
+      void (async () => {
+        try {
+          const timeline = await loadTimeline(paseo, agentId);
+          const result = await runFailover(paseo, runSettings, state, {
+            agent: {
+              id: agent.id,
+              workspaceId: agent.workspaceId ?? null,
+              provider: agent.provider,
+              cwd: agent.cwd,
+              title: agent.title,
+            },
+            turnId: null,
+            timeline: timeline.items,
+            reason: "manual",
+            evidence: "",
+            ...(same ? { sameProvider: true } : {}),
+            ...(targetProvider ? { targetProvider } : {}),
+            ...(handoff ? { handoff } : {}),
+          });
+          if (shouldClaimSourceAgent(result.status, same)) {
+            state.claim(agentId);
+          }
+          state.finishManualJob(agentId, result);
+        } catch (error: unknown) {
+          const message = errorText(error);
+          console.error("[continuity-plus] manual failover crashed", agentId, message);
+          state.finishManualJob(agentId, { status: "failed", newAgentId: null, message });
+        } finally {
+          state.finishInFlight(agentId);
+        }
+      })();
+      return {
+        status: "started",
+        newAgentId: null,
+        message: "Handoff started in background.",
+      };
     } catch (error) {
       return { status: "failed", newAgentId: null, message: errorText(error) };
     } finally {
-      state.finishInFlight(agentId);
+      if (!handedOff) {
+        state.finishInFlight(agentId);
+      }
     }
   });
 

@@ -1,10 +1,15 @@
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { failoverNowRpc, type TransitionCard as CardData } from "../shared/contracts";
+import {
+  failoverNowRpc,
+  getFailoverStatusRpc,
+  type TransitionCard as CardData,
+} from "../shared/contracts";
 import { t, type MessageKey } from "../shared/i18n";
 import { providerBadge } from "../shared/labels";
 import { useLocale } from "./locale-store";
+import { runManualFailoverAndWait } from "./wait-failover";
 
 const REASON_KEY: Record<CardData["reason"], MessageKey> = {
   quota: "transition.reason.quota",
@@ -22,25 +27,47 @@ export function TransitionCard(props: PluginTimelineItemProps<CardData>) {
   const to = data.toProvider ? providerBadge(data.toProvider) : null;
 
   const rpc = useRpc(failoverNowRpc);
+  const readFailoverStatus = useRpc(getFailoverStatusRpc);
   const [retrying, setRetrying] = useState(false);
   const [retryMessage, setRetryMessage] = useState<string | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, [agentId]);
 
   const canRetry =
     data.status === "exhausted" || data.status === "failed" || data.status === "halted";
 
   const handleRetry = async () => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
     setRetrying(true);
     setRetryMessage(null);
     try {
-      const result = await rpc({ agentId });
+      const result = await runManualFailoverAndWait({
+        input: { agentId },
+        start: rpc,
+        pollStatus: readFailoverStatus,
+        signal: controller.signal,
+      });
+      if (!result || controller.signal.aborted) return;
       setRetryMessage(result.message);
       if (result.status === "created" && result.newAgentId && nav?.openAgent) {
         nav.openAgent({ agentId: result.newAgentId });
       }
     } catch (err: any) {
-      setRetryMessage(err?.message ?? String(err));
+      if (!controller.signal.aborted) {
+        setRetryMessage(err?.message ?? String(err));
+      }
     } finally {
-      setRetrying(false);
+      if (!controller.signal.aborted) {
+        setRetrying(false);
+      }
     }
   };
 

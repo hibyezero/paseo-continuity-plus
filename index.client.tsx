@@ -11,11 +11,13 @@ import {
 import { SettingsScreen } from "./client/settings-screen";
 import { createPillPopover, type LiveUsageStore } from "./client/pill-popover";
 import { TransitionCard } from "./client/transition-card";
+import { runManualFailoverAndWait } from "./client/wait-failover";
 import {
   TRANSITION_KIND,
   TRANSITION_VERSION,
   TransitionCardSchema,
   failoverNowRpc,
+  getFailoverStatusRpc,
   getSessionHealthRpc,
   getSettingsRpc,
   type SessionHealth,
@@ -36,6 +38,7 @@ import { formatPct, isLowQuota, summarizeQuota, type UsageProvider } from "./sha
 
 export default function contribute(client: PluginClientContext) {
   setHostLocaleGetter(() => client.i18n?.locale);
+  const lifetime = new AbortController();
 
   client.addTimelineRenderer({
     kind: TRANSITION_KIND,
@@ -77,7 +80,13 @@ export default function contribute(client: PluginClientContext) {
     keywords: ["continuity", "continuity-plus", "failover", "quota", "rate limit"],
     context: "agent",
     async onSelect({ agent, rpc, openPanel }) {
-      const result = await rpc(failoverNowRpc, { agentId: agent.id });
+      const result = await runManualFailoverAndWait({
+        input: { agentId: agent.id },
+        start: (input) => rpc(failoverNowRpc, input),
+        pollStatus: (input) => rpc(getFailoverStatusRpc, input),
+        signal: lifetime.signal,
+      });
+      if (!result) return;
       if (result.status !== "created") throw new Error(result.message);
       openPanel("continuity-plus-chain");
     },
@@ -99,7 +108,13 @@ export default function contribute(client: PluginClientContext) {
     argumentHint: "",
     context: "agent",
     async onSubmit({ agent, rpc, openPanel }) {
-      const result = await rpc(failoverNowRpc, { agentId: agent.id });
+      const result = await runManualFailoverAndWait({
+        input: { agentId: agent.id },
+        start: (input) => rpc(failoverNowRpc, input),
+        pollStatus: (input) => rpc(getFailoverStatusRpc, input),
+        signal: lifetime.signal,
+      });
+      if (!result) return;
       if (result.status !== "created") throw new Error(result.message);
       openPanel("continuity-plus-chain");
     },
@@ -110,7 +125,6 @@ export default function contribute(client: PluginClientContext) {
   const agents = new Map<string, { provider: string; model: string | null; status?: string }>();
   const liveUsageByAgent = new Map<string, ContextUsage>();
   const liveUsageListeners = new Set<() => void>();
-  const lifetime = new AbortController();
 
   const notifyLiveUsage = () => {
     for (const listener of liveUsageListeners) listener();

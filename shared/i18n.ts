@@ -66,6 +66,7 @@ export const MESSAGES = {
     "popover.targetQuotaLeft": "{{pct}} left ({{window}})",
     "popover.targetQuotaUnknown": "quota unknown",
     "popover.compactAndMove": "Compact & move",
+    "popover.handoffInProgress": "Summarizing & opening new chat…",
 
     // Compact action & guards
     "compact.actionTitle": "Compact context",
@@ -244,6 +245,7 @@ export const MESSAGES = {
     "popover.targetQuotaLeft": "剩余 {{pct}}（{{window}}）",
     "popover.targetQuotaUnknown": "额度未知",
     "popover.compactAndMove": "压缩并切换",
+    "popover.handoffInProgress": "正在摘要并创建新窗，请稍候…",
 
     // Compact action & guards
     "compact.actionTitle": "压缩上下文",

@@ -1,10 +1,15 @@
 import { useAgent, usePaseo, useRpc, type PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { canCompactAgentStatus, compactAgentContext } from "../shared/compact";
-import { failoverNowRpc, getSessionHealthRpc, getSettingsRpc } from "../shared/contracts";
+import {
+  failoverNowRpc,
+  getFailoverStatusRpc,
+  getSessionHealthRpc,
+  getSettingsRpc,
+} from "../shared/contracts";
 import { t } from "../shared/i18n";
 import { providerBadge, providerIdOf } from "../shared/labels";
 import {
@@ -21,6 +26,7 @@ import {
 import { formatPct, isLowQuota, summarizeQuota } from "../shared/usage";
 import { requestAgentJump } from "./agent-jump";
 import { setLanguageSetting, useLocale } from "./locale-store";
+import { runManualFailoverAndWait } from "./wait-failover";
 
 export const USAGE_QUERY_KEY = ["continuity-plus-usage"];
 
@@ -51,6 +57,7 @@ export function createPillPopover(
     const locale = useLocale();
     const queryClient = useQueryClient();
     const failover = useRpc(failoverNowRpc);
+    const readFailoverStatus = useRpc(getFailoverStatusRpc);
     const readSettings = useRpc(getSettingsRpc);
     const readHealth = useRpc(getSessionHealthRpc);
     const agent = useAgent(agentId, (a) => {
@@ -71,6 +78,14 @@ export function createPillPopover(
     const [busy, setBusy] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [now, setNow] = useState(() => Date.now());
+    const activeAbortRef = useRef<AbortController | null>(null);
+
+    useEffect(() => {
+      return () => {
+        activeAbortRef.current?.abort();
+        activeAbortRef.current = null;
+      };
+    }, [agentId]);
 
     const settings = useQuery({ queryKey: ["continuity-plus-settings"], queryFn: () => readSettings({}) });
     useEffect(() => {
@@ -190,6 +205,11 @@ export function createPillPopover(
           borderColor: theme.colors.border,
         },
         rowText: { flex: 1, gap: 2 },
+        progressRow: {
+          flexDirection: "row" as const,
+          alignItems: "center" as const,
+          gap: 6,
+        },
         button: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.accent },
         buttonText: { color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" as const },
       }),
@@ -230,34 +250,57 @@ export function createPillPopover(
     };
 
     const move = async (provider: string) => {
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
       setBusy(provider);
       setError(null);
       try {
-        const result = await failover({ agentId, targetProvider: provider, handoff: "file" });
+        const result = await runManualFailoverAndWait({
+          input: { agentId, targetProvider: provider, handoff: "file" },
+          start: failover,
+          pollStatus: readFailoverStatus,
+          signal: controller.signal,
+        });
+        if (!result || controller.signal.aborted) return;
         if (result.status !== "created") {
           setError(result.message);
           return;
         }
         onSwitched({ workspaceId, agentId: result.newAgentId ?? agentId });
+        if (result.newAgentId) requestAgentJump(result.newAgentId);
         close();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setBusy(null);
+        if (!controller.signal.aborted) {
+          setBusy(null);
+        }
       }
     };
 
     const compactSame = async () => {
       if (!current) return;
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
       setBusy("same");
       setError(null);
       try {
-        const result = await failover({
-          agentId,
-          targetProvider: providerIdOf(current),
-          sameProvider: true,
-          handoff: "file",
+        const result = await runManualFailoverAndWait({
+          input: {
+            agentId,
+            targetProvider: providerIdOf(current),
+            sameProvider: true,
+            handoff: "file",
+          },
+          start: failover,
+          pollStatus: readFailoverStatus,
+          signal: controller.signal,
         });
+        if (!result || controller.signal.aborted) return;
         if (result.status !== "created" || !result.newAgentId) {
           setError(result.message);
           return;
@@ -266,9 +309,13 @@ export function createPillPopover(
         requestAgentJump(result.newAgentId);
         close();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setBusy(null);
+        if (!controller.signal.aborted) {
+          setBusy(null);
+        }
       }
     };
 
@@ -384,6 +431,12 @@ export function createPillPopover(
             </View>
           );
         })}
+        {busy !== null && busy !== "compact" ? (
+          <View style={styles.progressRow}>
+            <ActivityIndicator size="small" color={theme.colors.accent} />
+            <Text style={styles.muted}>{t(locale, "popover.handoffInProgress")}</Text>
+          </View>
+        ) : null}
         {error ? <Text style={styles.warn}>{error}</Text> : null}
       </View>
     );
