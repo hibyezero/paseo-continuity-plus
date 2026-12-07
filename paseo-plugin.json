@@ -1,0 +1,22 @@
+{
+  "id": "continuity-plus",
+  "name": "Continuity Plus",
+  "description": "Idle cache-expiry warnings, zero-cold-read same-model handoffs, automatic checkpoints, in-place /compact, and cross-provider failover for Paseo agents.",
+  "requirements": {
+    "paseo": ">=0.18.0"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "Continuity Plus 续棒",
+      "description": "面向 Paseo 会话的冷缓存预警、同模型零冷读开新窗续棒、零 Token 自动进度快照、一键原地 /compact 与跨厂商自动接力。",
+      "media": [
+        "assets/settings-zh-CN.png"
+      ]
+    }
+  },
+  "media": [
+    "assets/popover-en.png",
+    "assets/settings-en.png",
+    "assets/context-summary-en.png"
+  ]
+}
