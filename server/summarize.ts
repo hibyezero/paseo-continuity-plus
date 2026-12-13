@@ -3,6 +3,41 @@ import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { ContinuitySettings } from "../shared/settings";
 import { LABEL, providerIdOf } from "../shared/labels";
 import { buildHandoffPrompt, redact, type HandoffMeta } from "./serialize";
+import type { ContinuityState } from "./state";
+
+export const SUMMARY_AGENT_TITLE = "Continuity Plus summary";
+
+const SUMMARY_AGENT_TITLES = new Set<string>([
+  SUMMARY_AGENT_TITLE,
+  "Continuity summary",
+]);
+
+export interface InternalAgentCandidate {
+  id?: string | null;
+  title?: string | null;
+  background?: boolean | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
+  labels?: Readonly<Record<string, string>> | null;
+}
+
+/**
+ * Identifies internal helper agents (our own summary agents and any Paseo
+ * background helper agents) that must never trigger failover, health tracking,
+ * or auto-checkpoints.
+ */
+export function isIgnoredInternalAgent(
+  agent: InternalAgentCandidate,
+  state?: Pick<ContinuityState, "isInternalAgent">,
+): boolean {
+  if (agent.background === true) return true;
+  if (agent.id && state?.isInternalAgent(agent.id)) return true;
+  if (agent.metadata?.[LABEL.reason] === "summary") return true;
+  if (agent.labels?.[LABEL.reason] === "summary") return true;
+  if (typeof agent.title === "string" && SUMMARY_AGENT_TITLES.has(agent.title.trim())) {
+    return true;
+  }
+  return false;
+}
 
 interface SummarySource {
   id: string;
@@ -220,6 +255,7 @@ export async function summarizeTimeline(
   agent: SummarySource,
   timeline: readonly AgentTimelineItem[],
   meta: HandoffMeta,
+  state?: Pick<ContinuityState, "markInternalAgent">,
 ): Promise<{ text: string; by: string } | null> {
   const { summary } = settings;
   if (!summary.enabled || !summary.provider) return null;
@@ -243,10 +279,15 @@ export async function summarizeTimeline(
         systemPrompt: SYSTEM_PROMPT,
         ...(thinkingOptionId ? { thinkingOptionId } : {}),
       },
-      title: "Continuity Plus summary",
+      background: true,
+      title: SUMMARY_AGENT_TITLE,
       prompt: `${INSTRUCTIONS}\n\n${source}`,
       labels: { [LABEL.provider]: summary.provider, [LABEL.reason]: "summary" },
+      metadata: { [LABEL.provider]: summary.provider, [LABEL.reason]: "summary" },
     });
+    if (typeof handle?.id === "string" && handle.id.length > 0) {
+      state?.markInternalAgent(handle.id);
+    }
     try {
       const result = await handle.waitForFinish(summary.timeoutSeconds * 1000);
       const text = result.lastMessage?.trim();

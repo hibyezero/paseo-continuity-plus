@@ -12,7 +12,7 @@ import { extractContextUsage, type ContextUsage } from "../shared/session-health
 import type { ChainEntry, ContinuitySettings } from "../shared/settings";
 import { checkBreaker, chainPositionFromLabels, nextConsecutive, pickNextEntry } from "./chain";
 import { healthFromLoaded, latestTimestampMs } from "./session-health";
-import { summarizeTimeline } from "./summarize";
+import { isIgnoredInternalAgent, summarizeTimeline } from "./summarize";
 import { writeHandoffFile } from "./handoff-file";
 import { buildHandoffPrompt, enforceSingleReadCaps } from "./serialize";
 import type { ContinuityState } from "./state";
@@ -24,6 +24,8 @@ export interface FailedAgent {
   provider: string;
   cwd: string;
   title: string | null;
+  background?: boolean;
+  metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface FailoverRequest {
@@ -102,7 +104,43 @@ export async function runFailover(
   request: FailoverRequest,
 ): Promise<FailoverResult> {
   const { agent, reason } = request;
+  if (isIgnoredInternalAgent(agent, state)) {
+    log("skipping failover for internal helper agent", agent.id);
+    return {
+      status: "skipped",
+      newAgentId: null,
+      message: "Internal helper agents are excluded from failover.",
+    };
+  }
+
   const fromProvider = providerIdOf(agent.provider);
+  const oldHandle = paseo.agents.ref(agent.id);
+  const refreshed = await oldHandle.refresh().catch((error: unknown) => {
+    log("could not refresh failed agent", agent.id, errorText(error));
+    return null;
+  });
+  const labels = refreshed?.agent.labels ?? {};
+  if (
+    isIgnoredInternalAgent(
+      {
+        id: agent.id,
+        title: refreshed?.agent.title ?? agent.title,
+        background: refreshed?.agent.background ?? agent.background,
+        metadata: refreshed?.agent.metadata ?? agent.metadata,
+        labels,
+      },
+      state,
+    )
+  ) {
+    state.markInternalAgent(agent.id);
+    log("skipping failover for internal helper agent (verified via refresh)", agent.id);
+    return {
+      status: "skipped",
+      newAgentId: null,
+      message: "Internal helper agents are excluded from failover.",
+    };
+  }
+
   const card = cardWriter(paseo, agent.id, {
     reason,
     evidence: request.evidence,
@@ -114,13 +152,6 @@ export async function runFailover(
       reason === "quota" ? settings.cooldownMinutes.quota : settings.cooldownMinutes.rateLimit;
     state.coolDown(fromProvider, request.resetAt ?? Date.now() + minutes * 60_000);
   }
-
-  const oldHandle = paseo.agents.ref(agent.id);
-  const refreshed = await oldHandle.refresh().catch((error: unknown) => {
-    log("could not refresh failed agent", agent.id, errorText(error));
-    return null;
-  });
-  const labels = refreshed?.agent.labels ?? {};
   const position = chainPositionFromLabels(agent.id, labels);
   const isSuccessor = Boolean(labels[LABEL.chainId]);
   const madeProgress = !isSuccessor || userMessages(request.timeline).length > 1;
@@ -185,7 +216,7 @@ export async function runFailover(
     evidence: request.evidence,
   };
   const enforceCap = settings.contextMode !== "full";
-  const summary = await summarizeTimeline(paseo, settings, agent, request.timeline, meta);
+  const summary = await summarizeTimeline(paseo, settings, agent, request.timeline, meta, state);
   const summaryPrefix = summary
     ? `## Summary of the work so far (written by ${summary.by})\n\n${summary.text.trim()}\n\n`
     : "";

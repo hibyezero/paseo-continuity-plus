@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { LABEL } from "../shared/labels";
 import { DEFAULT_SETTINGS } from "../shared/settings";
-import { pickLowestThinkingOptionId, summarizeTimeline } from "./summarize";
+import { ContinuityState } from "./state";
+import {
+  isIgnoredInternalAgent,
+  pickLowestThinkingOptionId,
+  SUMMARY_AGENT_TITLE,
+  summarizeTimeline,
+} from "./summarize";
 
 const agent = { id: "a1", workspaceId: "w1", cwd: "/tmp/p" };
 const meta = { fromAgentId: "a1", fromProvider: "codex", cwd: "/tmp/p", reason: "manual" as const, evidence: "" };
@@ -19,7 +26,14 @@ function fakePaseo(
 ) {
   const archive = options?.archive ?? vi.fn(async () => ({}));
   const create = vi.fn(
-    async (_opts?: { config?: Record<string, unknown>; prompt: string }) => ({
+    async (_opts?: {
+      config?: Record<string, unknown>;
+      prompt: string;
+      background?: boolean;
+      metadata?: Record<string, unknown>;
+      labels?: Record<string, string>;
+    }) => ({
+      id: "summary-agent-1",
       waitForFinish: async () => result,
       archive,
     }),
@@ -169,6 +183,41 @@ describe("summarizeTimeline", () => {
     const res2 = await summarizeTimeline(highOnly.paseo, enabled, agent, timeline, meta);
     expect(res2?.text).toBe("No low tier");
     expect(highOnly.create.mock.calls[0]?.[0]?.config).not.toHaveProperty("thinkingOptionId");
+  });
+
+  it("marks summary agents as background with metadata/labels and registers id in state", async () => {
+    const state = new ContinuityState();
+    const { paseo, create } = fakePaseo({ status: "idle", lastMessage: "Condensed" });
+    const res = await summarizeTimeline(paseo, enabled, agent, timeline, meta, state);
+    expect(res?.text).toBe("Condensed");
+    const opts = create.mock.calls[0]?.[0];
+    expect(opts?.background).toBe(true);
+    expect(opts?.labels?.[LABEL.reason]).toBe("summary");
+    expect(opts?.metadata?.[LABEL.reason]).toBe("summary");
+    expect(state.isInternalAgent("summary-agent-1")).toBe(true);
+  });
+});
+
+describe("isIgnoredInternalAgent", () => {
+  it("detects background helpers, tracked ids, metadata, labels, and summary titles", () => {
+    const state = new ContinuityState();
+    state.markInternalAgent("tracked-id");
+
+    expect(isIgnoredInternalAgent({ id: "a", background: true })).toBe(true);
+    expect(isIgnoredInternalAgent({ id: "tracked-id" }, state)).toBe(true);
+    expect(isIgnoredInternalAgent({ id: "b", metadata: { [LABEL.reason]: "summary" } })).toBe(true);
+    expect(isIgnoredInternalAgent({ id: "c", labels: { [LABEL.reason]: "summary" } })).toBe(true);
+    expect(isIgnoredInternalAgent({ id: "d", title: SUMMARY_AGENT_TITLE })).toBe(true);
+    expect(isIgnoredInternalAgent({ id: "e", title: "Continuity summary" })).toBe(true);
+    expect(
+      isIgnoredInternalAgent({
+        id: "normal-user-agent",
+        title: "Fix login bug",
+        background: false,
+        metadata: {},
+        labels: {},
+      }, state),
+    ).toBe(false);
   });
 });
 

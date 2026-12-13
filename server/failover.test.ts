@@ -331,4 +331,60 @@ describe("runFailover same-model compact", () => {
     expect(created).toHaveLength(1);
     expect(created[0]?.config.provider).toBe("codex/gpt-5.4");
   });
+
+  it("never fails over or cools down providers for internal summary agents", async () => {
+    const cwd = await tempDir();
+    const state = new ContinuityState();
+    const { paseo, created } = harness({
+      cwd,
+      model: "muse-ember-1.1-free",
+      currentModeId: null,
+      thinkingOptionId: null,
+      labels: { [LABEL.provider]: "pi", [LABEL.reason]: "summary" },
+      entries: [codexCatalog, claudeCatalog],
+    });
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      chain: [entry("pi"), entry("codex", "gpt-5.4"), entry("claude", "sonnet")],
+    };
+
+    // Case 1: caught by refreshed labels even if title was altered and state was empty
+    const byLabels = await runFailover(paseo, settings, state, {
+      agent: {
+        id: "summary-by-labels",
+        workspaceId: "ws",
+        provider: "pi/muse-ember-1.1-free",
+        cwd,
+        title: "Renamed helper",
+      },
+      turnId: "t-429",
+      timeline,
+      reason: "quota",
+      evidence: "HTTP 429 insufficient_quota",
+    });
+    expect(byLabels.status).toBe("skipped");
+    expect(created).toHaveLength(0);
+    expect(state.isCoolingDown("pi")).toBe(false);
+    expect(state.recentFailovers()).toBe(0);
+    expect(state.isInternalAgent("summary-by-labels")).toBe(true);
+
+    // Case 2: caught immediately by title/background before refresh
+    const byTitle = await runFailover(paseo, settings, state, {
+      agent: {
+        id: "summary-by-title",
+        workspaceId: "ws",
+        provider: "pi/muse-ember-1.1-free",
+        cwd,
+        title: "Continuity Plus summary",
+      },
+      turnId: "t-429-2",
+      timeline,
+      reason: "quota",
+      evidence: "HTTP 429 insufficient_quota",
+    });
+    expect(byTitle.status).toBe("skipped");
+    expect(created).toHaveLength(0);
+    expect(state.isCoolingDown("pi")).toBe(false);
+    expect(state.recentFailovers()).toBe(0);
+  });
 });

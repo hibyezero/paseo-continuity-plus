@@ -29,6 +29,7 @@ import {
   measureTimeline,
 } from "./server/session-health";
 import { ContinuityState } from "./server/state";
+import { isIgnoredInternalAgent } from "./server/summarize";
 
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(continuitySettings);
@@ -53,6 +54,7 @@ export default function contribute(server: PluginServerContext) {
 
   const removeTurnHook = server.addHook("agent.turn.after", async (event, { paseo }) => {
     if (stopped) return;
+    if (isIgnoredInternalAgent(event.agent, state)) return;
     const isSubagent = event.agent.parentAgentId !== null;
     if (isSubagent && !settings.includeSubagents) return;
 

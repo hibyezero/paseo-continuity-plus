@@ -4,6 +4,7 @@ import { GLOBAL_WINDOW_MS } from "./chain";
 
 export const SESSION_FAILURE_TTL_MS = 10 * 60_000;
 export const MANUAL_JOB_TTL_MS = 10 * 60_000;
+export const INTERNAL_AGENT_TTL_MS = 60 * 60_000;
 
 interface ManualJobRecord {
   phase: "running" | "done";
@@ -28,6 +29,8 @@ export class ContinuityState {
   private readonly sessionFailures = new Map<string, number>();
   /** In-memory tracking for detached manual handoff jobs. */
   private readonly manualJobs = new Map<string, ManualJobRecord>();
+  /** Internal helper agents (e.g. summary agents) that must never trigger failover. */
+  private readonly internalAgents = new Map<string, number>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -164,6 +167,31 @@ export class ContinuityState {
       return { phase: "idle", result: null };
     }
     return { phase: record.phase, result: record.result };
+  }
+
+  private pruneInternalAgents(): void {
+    const now = this.now();
+    for (const [agentId, expiresAt] of this.internalAgents) {
+      if (expiresAt <= now) {
+        this.internalAgents.delete(agentId);
+      }
+    }
+  }
+
+  /** Marks an internal helper agent (such as a summary session) so hooks and failover ignore it. */
+  markInternalAgent(agentId: string, ttlMs = INTERNAL_AGENT_TTL_MS): void {
+    this.pruneInternalAgents();
+    this.internalAgents.set(agentId, this.now() + ttlMs);
+  }
+
+  isInternalAgent(agentId: string): boolean {
+    const expiresAt = this.internalAgents.get(agentId);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= this.now()) {
+      this.internalAgents.delete(agentId);
+      return false;
+    }
+    return true;
   }
 }
 
