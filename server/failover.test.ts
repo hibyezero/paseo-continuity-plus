@@ -388,3 +388,48 @@ describe("runFailover same-model compact", () => {
     expect(state.recentFailovers()).toBe(0);
   });
 });
+
+describe("exhausted chain recovery", () => {
+  it("lifts the exhausted mark once the earliest cooling fallback recovers", async () => {
+    const cwd = await tempDir();
+    let now = 1_800_000_000_000;
+    const state = new ContinuityState(() => now);
+    state.coolDown("claude", now + 60 * 60_000);
+    const { paseo, created } = harness({
+      cwd,
+      model: "gpt-5.4",
+      currentModeId: null,
+      thinkingOptionId: null,
+      entries: [codexCatalog, claudeCatalog],
+    });
+    const result = await runFailover(
+      paseo,
+      { ...DEFAULT_SETTINGS, chain: [entry("codex"), entry("claude", "sonnet")] },
+      state,
+      {
+        agent: { id: "agent-cooling", workspaceId: "ws", provider: "codex", cwd, title: "t" },
+        turnId: "turn-1",
+        timeline,
+        reason: "quota",
+        evidence: "Individual quota reached",
+        resetAt: now + 50 * 60 * 60_000,
+      },
+    );
+    expect(result.status).toBe("exhausted");
+    expect(created).toHaveLength(0);
+    expect(state.isChainExhausted("agent-cooling")).toBe(true);
+    now += 60 * 60_000 + 1;
+    expect(state.isChainExhausted("agent-cooling")).toBe(false);
+    expect(state.isCoolingDown("codex")).toBe(true);
+  });
+
+  it("keeps a circuit-breaker halt until a manual retry", () => {
+    let now = 1_800_000_000_000;
+    const state = new ContinuityState(() => now);
+    state.markChainExhausted("chain-x");
+    now += 365 * 24 * 60 * 60_000;
+    expect(state.isChainExhausted("chain-x")).toBe(true);
+    state.clearExhaustedChains();
+    expect(state.isChainExhausted("chain-x")).toBe(false);
+  });
+});

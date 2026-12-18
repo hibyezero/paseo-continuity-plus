@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const DIR_LINK_TYPE = process.platform === "win32" ? "junction" : "dir";
 import {
+  lastIndexHeaderReads,
   renderCheckpointMarkdown,
   sanitizeAgentId,
   shouldWriteCheckpoint,
@@ -287,5 +288,30 @@ describe("writeAutoCheckpoint", () => {
     ).rejects.toThrow(/symbolic link/i);
 
     expect(await readdir(outside)).toEqual([]);
+  });
+});
+
+describe("LATEST.md index cache", () => {
+  it("re-reads only checkpoint files that changed since the last rebuild", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "continuity-ckpt-index-"));
+    directories.push(cwd);
+    const now = Date.now();
+    const write = (agentId: string, turnCount: number) =>
+      writeAutoCheckpoint({
+        agentId,
+        provider: "codex",
+        cwd,
+        title: `Task ${agentId}`,
+        turnCount,
+        outcomeKind: "completed",
+        timeline: sampleTimeline(),
+        now,
+      });
+    for (const id of ["a1", "a2", "a3", "a4"]) await write(id, 2);
+    await write("a2", 5);
+    expect(lastIndexHeaderReads).toBe(1);
+    const latest = await readFile(join(cwd, ".paseo", "continuity-plus", "LATEST.md"), "utf8");
+    for (const id of ["a1", "a2", "a3", "a4"]) expect(latest).toContain(`Task ${id}`);
+    expect(latest).toMatch(/Task a2 \| codex \| 5 \|/);
   });
 });

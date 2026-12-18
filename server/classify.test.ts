@@ -47,6 +47,23 @@ describe("classifyTurn", () => {
     expect(result?.resetAt).toBe(1_759_300_000_000);
   });
 
+  it("detects an Antigravity 'Individual quota reached' status line and its compound reset", () => {
+    const now = 1_759_000_000_000;
+    const result = classifyTurn(
+      completed,
+      [
+        user("fix it"),
+        assistant(
+          "? Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 49h49m16s.",
+        ),
+      ],
+      ALL,
+      now,
+    );
+    expect(result?.class).toBe("quota");
+    expect(result?.resetAt).toBe(now + (49 * 3600 + 49 * 60 + 16) * 1000);
+  });
+
   it("detects rate limits from an error item in the latest turn", () => {
     const result = classifyTurn(
       failed("turn failed"),
@@ -108,6 +125,15 @@ describe("parseResetAt", () => {
   const now = new Date(2026, 8, 30, 10, 0, 0).getTime();
   it("parses relative durations", () => {
     expect(parseResetAt("Please try again in 20 minutes", now)).toBe(now + 20 * 60_000);
+  });
+  it("parses compound durations", () => {
+    expect(parseResetAt("Resets in 49h49m16s.", now)).toBe(
+      now + (49 * 3600 + 49 * 60 + 16) * 1000,
+    );
+    expect(parseResetAt("try again in 1 day, 2 hours and 5 minutes", now)).toBe(
+      now + (86_400 + 2 * 3600 + 5 * 60) * 1000,
+    );
+    expect(parseResetAt("retry in 1.5h", now)).toBe(now + 1.5 * 3_600_000);
   });
   it("parses clock times, rolling to tomorrow when already past", () => {
     expect(parseResetAt("limit resets at 3pm", now)).toBe(

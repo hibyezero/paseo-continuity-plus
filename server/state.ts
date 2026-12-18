@@ -14,7 +14,8 @@ interface ManualJobRecord {
 
 /**
  * In-memory failover state for one plugin process. Lost on reload or daemon
- * restart; durable chain counters live in agent labels instead.
+ * restart, except provider cooldowns, which the server persists through
+ * `onCooldownsChanged` / `restoreCooldowns`. Durable chain counters live in agent labels.
  */
 export class ContinuityState {
   private readonly handled = new Set<string>();
@@ -22,7 +23,7 @@ export class ContinuityState {
   private readonly cooldowns = new Map<string, number>();
   private failoverTimes: number[] = [];
   /** Chains where all providers are cooling down or unavailable. */
-  private readonly exhaustedChains = new Set<string>();
+  private readonly exhaustedChains = new Map<string, number>();
   /** Per-agent session size. Lost on reload; the health RPC rebuilds it on demand. */
   private readonly sessions = new Map<string, SessionHealth>();
   /** Negative cache for agents whose timeline fetch failed (epoch ms until expiry). */
@@ -70,12 +71,51 @@ export class ContinuityState {
 
   coolDown(provider: string, until: number): void {
     const id = providerIdOf(provider);
-    this.cooldowns.set(id, Math.max(until, this.cooldowns.get(id) ?? 0));
+    const next = Math.max(until, this.cooldowns.get(id) ?? 0);
+    if (next === this.cooldowns.get(id)) return;
+    this.cooldowns.set(id, next);
+    this.onCooldownsChanged?.(this.cooldownSnapshot());
   }
 
   isCoolingDown(provider: string): boolean {
     const until = this.cooldowns.get(providerIdOf(provider));
     return until !== undefined && until > this.now();
+  }
+
+  /** Called after every cooldown change so the owner can persist it across reloads. */
+  onCooldownsChanged: ((snapshot: Record<string, number>) => void) | null = null;
+
+  /** Unexpired cooldowns, keyed by provider id, as epoch ms. */
+  cooldownSnapshot(): Record<string, number> {
+    const now = this.now();
+    const out: Record<string, number> = {};
+    for (const [provider, until] of this.cooldowns) {
+      if (until > now) out[provider] = until;
+    }
+    return out;
+  }
+
+  /** Restores persisted cooldowns, dropping expired or malformed entries. Never shortens a live one. */
+  restoreCooldowns(snapshot: Readonly<Record<string, unknown>>): void {
+    const now = this.now();
+    for (const [provider, until] of Object.entries(snapshot)) {
+      if (typeof until !== "number" || !Number.isFinite(until) || until <= now) continue;
+      const id = providerIdOf(provider);
+      this.cooldowns.set(id, Math.max(until, this.cooldowns.get(id) ?? 0));
+    }
+  }
+
+  /** Earliest future cooldown end among `providers`, or undefined when none is cooling. */
+  earliestCooldownEnd(providers: readonly string[]): number | undefined {
+    const now = this.now();
+    let earliest: number | undefined;
+    for (const provider of providers) {
+      const until = this.cooldowns.get(providerIdOf(provider));
+      if (until !== undefined && until > now && (earliest === undefined || until < earliest)) {
+        earliest = until;
+      }
+    }
+    return earliest;
   }
 
   recordFailover(): void {
@@ -88,13 +128,23 @@ export class ContinuityState {
     return this.failoverTimes.length;
   }
 
-  /** Mark a chain as exhausted so auto-failover stops retrying it. */
-  markChainExhausted(chainId: string): void {
-    this.exhaustedChains.add(chainId);
+  /**
+   * Mark a chain as exhausted so auto-failover stops retrying it.
+   * With `until`, the mark lifts by itself once that time passes (e.g. the earliest
+   * fallback cooldown ends). Without it, only a manual retry or a settings change clears it.
+   */
+  markChainExhausted(chainId: string, until?: number): void {
+    this.exhaustedChains.set(chainId, until ?? Number.POSITIVE_INFINITY);
   }
 
   isChainExhausted(chainId: string): boolean {
-    return this.exhaustedChains.has(chainId);
+    const until = this.exhaustedChains.get(chainId);
+    if (until === undefined) return false;
+    if (until <= this.now()) {
+      this.exhaustedChains.delete(chainId);
+      return false;
+    }
+    return true;
   }
 
   /** Clear exhausted state and handled set — called when settings change. */
@@ -109,6 +159,27 @@ export class ContinuityState {
   recordSession(agentId: string, health: SessionHealth): void {
     this.sessionFailures.delete(agentId);
     this.sessions.set(agentId, health);
+  }
+
+  /** Turn id whose items the cached session size already includes (enables incremental reads). */
+  private readonly measuredTurns = new Map<string, string>();
+  private readonly checkpoints = new Map<string, { at: number; turnCount: number }>();
+
+  markMeasuredTurn(agentId: string, turnId: string | null): void {
+    if (turnId) this.measuredTurns.set(agentId, turnId);
+    else this.measuredTurns.delete(agentId);
+  }
+
+  measuredTurn(agentId: string): string | null {
+    return this.measuredTurns.get(agentId) ?? null;
+  }
+
+  recordCheckpoint(agentId: string, turnCount: number): void {
+    this.checkpoints.set(agentId, { at: this.now(), turnCount });
+  }
+
+  lastCheckpoint(agentId: string): { at: number; turnCount: number } | null {
+    return this.checkpoints.get(agentId) ?? null;
   }
 
   session(agentId: string): SessionHealth | null {

@@ -20,7 +20,8 @@ const QUOTA = [
   /you(?:'|’)?ve (?:hit|reached) your (?:usage |weekly |daily |monthly |session )?limit/i,
   /out of credits/i,
   /credit balance is too low/i,
-  /quota (?:exceeded|exhausted)/i,
+  // Antigravity (agy acp): "Individual quota reached. ... Resets in 49h49m16s."
+  /quota\s+(?:exceeded|exhausted|reached)/i,
   /exceeded your current quota/i,
   /resource[_ ]exhausted/i,
   /usage_limit/i,
@@ -95,14 +96,26 @@ export function parseResetAt(text: string, now: number): number | undefined {
     }
   }
 
+  // One or more "<n><unit>" parts: "20 minutes", "49h49m16s", "1 day, 2 hours and 5 minutes".
+  const UNIT = String.raw`(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)`;
+  const PART = String.raw`\d+(?:\.\d+)?\s*${UNIT}(?![a-z])`;
   const relative = text.match(
-    /(?:try again|retry|resets?) in (\d+(?:\.\d+)?)\s*(s|sec|seconds?|m|min|minutes?|h|hr|hours?)\b/i,
+    new RegExp(String.raw`(?:try again|retry|resets?) in (${PART}(?:(?:\s*,\s*|\s+and\s+|\s*)${PART})*)`, "i"),
   );
   if (relative) {
-    const amount = Number(relative[1]);
-    const unit = relative[2]!.toLowerCase();
-    const factor = unit.startsWith("h") ? 3_600_000 : unit.startsWith("m") ? 60_000 : 1000;
-    return now + amount * factor;
+    let total = 0;
+    for (const part of relative[1]!.matchAll(new RegExp(String.raw`(\d+(?:\.\d+)?)\s*(${UNIT})(?![a-z])`, "gi"))) {
+      const unit = part[2]!.toLowerCase();
+      const factor = unit.startsWith("d")
+        ? 86_400_000
+        : unit.startsWith("h")
+          ? 3_600_000
+          : unit.startsWith("m")
+            ? 60_000
+            : 1000;
+      total += Number(part[1]) * factor;
+    }
+    return now + total;
   }
 
   const clock = text.match(/resets?(?: at)? (\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);

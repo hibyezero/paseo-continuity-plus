@@ -56,4 +56,4 @@ Continuity Plus runs a client UI inside the Paseo app and a background handler i
 - Starting a handoff or failover creates a new agent chat in the same workspace because Paseo plugins cannot swap the provider of an existing running agent in place.
 - In-place `/compact` relies on the active provider supporting the `/compact` command.
 - Context window occupancy uses authoritative host `lastUsage` when provided by the backend and falls back to character-based estimation otherwise.
-- In-memory failover cooldowns and session health caches reset on daemon restart or plugin reload; durable chain links remain in agent labels (`continuity-plus.*`).
+- Provider cooldowns persist in `$PASEO_HOME/plugin-data/continuity-plus/cooldowns.json` (default `~/.paseo`) and survive daemon restarts and plugin reloads. Session health caches still reset; durable chain links remain in agent labels (`continuity-plus.*`).

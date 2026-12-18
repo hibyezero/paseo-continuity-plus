@@ -15,7 +15,7 @@ Session-health guardrails, zero-cold-read same-model handoffs, automatic zero-to
 4. **Optional 120k adaptive LLM summary + 28k verbatim tail**  
    Enable **Use LLM summary** with a fast/cheap or local helper model to condense up to **120,000 characters** (configurable up to 400k) without dropping key numbers, file paths, or rejected approaches, placed right above a generous **28,000-character verbatim tail**. Any timeout or error transparently falls back to the structured transcript.
 5. **Zero-token automatic per-turn checkpoints (`LATEST.md`)**  
-   After every substantive turn, Continuity Plus writes a redacted Markdown checkpoint under `.paseo/continuity-plus/checkpoints/` and refreshes `.paseo/continuity-plus/LATEST.md` (rolling 7-day window, up to 15 sessions, self-ignored via `.gitignore`). Resume seamlessly after disconnects, restarts, or manual chat switches at **0 LLM token cost**.
+   After every substantive turn (large sessions over ~200k chars: every 5 turns, every 10 minutes, or on a failed turn), Continuity Plus writes a redacted Markdown checkpoint under `.paseo/continuity-plus/checkpoints/` and refreshes `.paseo/continuity-plus/LATEST.md` (rolling 7-day window, up to 15 sessions, self-ignored via `.gitignore`). Resume seamlessly after disconnects, restarts, or manual chat switches at **0 LLM token cost**.
 6. **One-click in-place `/compact` + model-scoped quota & cross-provider failover**  
    A dedicated composer toolbar action triggers `/compact` in place with active-turn collision guards (`running` / `initializing` / `closed`). Multi-family providers match quota windows to the active model family (preventing false 0% alarms from unrelated buckets), while quota/rate-limit failures still trigger automatic cross-provider failover with cooldowns, circuit breakers, transition cards, and the **Continuity Plus chain** panel.
 
@@ -64,7 +64,7 @@ Open **Settings → Plugins → Continuity Plus**. The UI supports **English** a
 | `summary.timeoutSeconds` | `180` | Timeout before falling back to structured plain transcript |
 | `maxSwitchesPerChain` | `3` | Circuit breaker: max automatic switches per chain |
 | `maxConsecutiveFailovers` | `2` | Circuit breaker: max consecutive switches without user progress |
-| `cooldownMinutes.quota` / `rateLimit` | `60` / `5` | Provider cooldown duration after automatic failover |
+| `cooldownMinutes.quota` / `rateLimit` | `60` / `5` | Provider cooldown after automatic failover when the provider states no reset time (a stated reset such as `Resets in 49h49m16s` wins). Cooldowns persist in `$PASEO_HOME/plugin-data/continuity-plus/cooldowns.json` across reloads |
 
 ### Optional debug shadow log
 

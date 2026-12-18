@@ -199,7 +199,14 @@ export async function runFailover(
     const message = same
       ? "Could not open a new chat on the current model (no selectable model was found)."
       : "No fallback provider is available (all are cooling down, unavailable, or unconfigured).";
-    if (!same) state.markChainExhausted(position.chainId);
+    if (!same) {
+      // Lift the mark once the first cooling fallback recovers; stay until manual retry
+      // only when nothing is cooling (providers unavailable or unconfigured).
+      const fallbacks = settings.chain
+        .map((entry) => entry.provider)
+        .filter((provider) => providerIdOf(provider) !== fromProvider);
+      state.markChainExhausted(position.chainId, state.earliestCooldownEnd(fallbacks));
+    }
     await card({ status: same ? "failed" : "exhausted", detail: message });
     return { status: same ? "failed" : "exhausted", newAgentId: null, message };
   }
@@ -486,6 +493,29 @@ export interface LoadedTimeline {
   items: AgentTimelineItem[];
   /** Latest entry timestamp in milliseconds, or null when none parse. */
   lastTimestampMs: number | null;
+}
+
+/**
+ * Loads only the latest turn (`tail`, `limit: 1`, `wholeTurns`). Returns null when the page
+ * cannot be trusted as one whole turn for `turnId` (older hosts page by item, a newer turn
+ * already started, or `turnId` is unknown); callers then fall back to `loadTimeline`.
+ */
+export async function loadLatestTurn(
+  paseo: PaseoApi,
+  agentId: string,
+  turnId: string | null,
+): Promise<AgentTimelineItem[] | null> {
+  if (!turnId) return null;
+  const page = await paseo.agents
+    .ref(agentId)
+    .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true, projection: "canonical" });
+  const entries = (page.entries ?? []) as Array<{ item?: AgentTimelineItem; turnId?: string }>;
+  // Some rows (e.g. the user message) may carry no turnId; every tagged row must match.
+  const tagged = entries.filter((entry) => entry.turnId !== undefined);
+  if (tagged.length === 0 || tagged.some((entry) => entry.turnId !== turnId)) return null;
+  if (entries.some((entry) => !entry.item)) return null;
+  const items = entries.map((entry) => entry.item as AgentTimelineItem);
+  return items[0]?.type === "user_message" ? items : null;
 }
 
 /** Loads the full canonical timeline for manual failover and session-health fallback. */

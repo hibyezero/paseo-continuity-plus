@@ -1,3 +1,4 @@
+import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   failoverNowRpc,
@@ -17,12 +18,15 @@ import {
   errorText,
   failoverBlockedByShortChain,
   fetchAgentContextUsage,
+  loadLatestTurn,
   loadTimeline,
   runFailover,
   sessionHealthFromTimeline,
   shouldClaimSourceAgent,
 } from "./server/failover";
 import { writeAutoCheckpoint } from "./server/checkpoint";
+import { CooldownStore } from "./server/cooldown-store";
+import { addTurnToHealth, needsFullTimeline } from "./server/turn-read";
 import {
   appendShadowHealthLog,
   buildShadowHealthEntry,
@@ -31,11 +35,32 @@ import {
 import { ContinuityState } from "./server/state";
 import { isIgnoredInternalAgent } from "./server/summarize";
 
+type CooldownPersistence = Pick<CooldownStore, "load" | "save">;
+
 export default function contribute(server: PluginServerContext) {
+  return contributeWith(server, new CooldownStore());
+}
+
+/** Same as the default export, with injectable cooldown persistence (tests use an in-memory one). */
+export function contributeWith(server: PluginServerContext, cooldownStore: CooldownPersistence) {
   const settingsHandle = server.registerSettings(continuitySettings);
   const state = new ContinuityState();
   let settings: ContinuitySettings = DEFAULT_SETTINGS;
   let stopped = false;
+
+  // Provider cooldowns survive reloads so a long quota reset is not retried right after a restart.
+  const restored = cooldownStore
+    .load()
+    .then((saved) => state.restoreCooldowns(saved))
+    .catch(() => undefined);
+  state.onCooldownsChanged = () => {
+    // Wait for the restore so an early save cannot drop cooldowns persisted by the last run.
+    void restored
+      .then(() => cooldownStore.save(state.cooldownSnapshot()))
+      .catch((error: unknown) => {
+        console.error("[continuity-plus] could not persist cooldowns", errorText(error));
+      });
+  };
 
   void settingsHandle.read().then((current) => {
     if (current.status === "ready") {
@@ -58,32 +83,60 @@ export default function contribute(server: PluginServerContext) {
     const isSubagent = event.agent.parentAgentId !== null;
     if (isSubagent && !settings.includeSubagents) return;
 
-    // Detached: loading full timeline and agent creation can outlast hook limits.
+    // Detached: loading the timeline and agent creation can outlast hook limits.
     void (async () => {
+      const agentId = event.agent.id;
+      const shadowDebug = process.env.PASEO_CONTINUITY_DEBUG_SHADOW === "1";
       const eventUsage = extractContextUsage((event.agent as { lastUsage?: unknown }).lastUsage);
-      const [loaded, refreshedUsage] = await Promise.all([
-        loadTimeline(paseo, event.agent.id),
+      const usagePromise =
         eventUsage.contextTokens !== null
           ? Promise.resolve(eventUsage)
-          : fetchAgentContextUsage(paseo, event.agent.id),
-      ]);
-      const timeline = loaded.items;
-      const measured = measureTimeline(timeline);
-      const effectiveUsage = eventUsage.contextTokens !== null ? eventUsage : refreshedUsage;
-      if (timeline.length > 0 || effectiveUsage.contextTokens !== null) {
-        const base: SessionHealth = {
-          lastTurnEndedAt: Date.now(),
-          ...measured,
-        };
-        state.recordSession(event.agent.id, overlayContextUsage(base, effectiveUsage) ?? base);
+          : fetchAgentContextUsage(paseo, agentId);
+
+      // Long sessions read only the finished turn; the full timeline is loaded when the cached
+      // size cannot be extended, a checkpoint is due, or a failover actually needs it.
+      const cached = state.session(agentId);
+      let full: AgentTimelineItem[] | null = null;
+      let turn: AgentTimelineItem[] | null = null;
+      const wantsFull =
+        shadowDebug ||
+        needsFullTimeline({
+          cached,
+          measuredTurnId: state.measuredTurn(agentId),
+          turnId: event.turnId,
+          outcomeKind: event.outcome.kind,
+          autoCheckpoint: settings.autoCheckpoint,
+          lastCheckpoint: state.lastCheckpoint(agentId),
+          now: Date.now(),
+        });
+      if (!wantsFull) {
+        turn = await loadLatestTurn(paseo, agentId, event.turnId).catch(() => null);
       }
-      if (
-        process.env.PASEO_CONTINUITY_DEBUG_SHADOW === "1" &&
-        timeline.length > 0 &&
-        event.agent.cwd
-      ) {
+      let measured =
+        turn && cached
+          ? state.measuredTurn(agentId) === event.turnId
+            ? {
+                lastTurnEndedAt: cached.lastTurnEndedAt,
+                turnCount: cached.turnCount,
+                timelineChars: cached.timelineChars,
+                ...(cached.compacted ? { compacted: true } : {}),
+              }
+            : addTurnToHealth(cached, turn, Date.now())
+          : null;
+      if (!measured) {
+        full = (await loadTimeline(paseo, agentId)).items;
+        turn = null;
+        measured = { lastTurnEndedAt: Date.now(), ...measureTimeline(full) };
+      }
+      const effectiveUsage = await usagePromise;
+      if ((full ? full.length > 0 : true) || effectiveUsage.contextTokens !== null) {
+        const base: SessionHealth = measured;
+        state.recordSession(agentId, overlayContextUsage(base, effectiveUsage) ?? base);
+        state.markMeasuredTurn(agentId, event.turnId);
+      }
+      if (shadowDebug && full && full.length > 0 && event.agent.cwd) {
         try {
-          const shadow = buildShadowHealthEntry(event.agent.id, timeline);
+          const shadow = buildShadowHealthEntry(agentId, full);
           console.log("[continuity-plus] health shadow", {
             agentId: shadow.agentId,
             turns: shadow.turnCount,
@@ -96,48 +149,51 @@ export default function contribute(server: PluginServerContext) {
           });
           await appendShadowHealthLog(event.agent.cwd, shadow);
         } catch (error: unknown) {
-          console.error("[continuity-plus] shadow health log failed", event.agent.id, errorText(error));
+          console.error("[continuity-plus] shadow health log failed", agentId, errorText(error));
         }
       }
-      if (settings.autoCheckpoint) {
+      if (settings.autoCheckpoint && full) {
         try {
           const res = await writeAutoCheckpoint({
-            agentId: event.agent.id,
+            agentId,
             provider: event.agent.provider,
             cwd: event.agent.cwd,
-            title: event.agent.title ?? event.agent.id,
+            title: event.agent.title ?? agentId,
             turnCount: measured.turnCount,
             outcomeKind: event.outcome.kind,
-            timeline,
+            timeline: full,
           });
           if (res.written) {
+            state.recordCheckpoint(agentId, measured.turnCount);
             console.log("[continuity-plus] checkpoint saved", {
-              agentId: event.agent.id,
+              agentId,
               turns: measured.turnCount,
               path: res.checkpointPath,
             });
           }
         } catch (error: unknown) {
-          console.error("[continuity-plus] auto checkpoint failed", event.agent.id, errorText(error));
+          console.error("[continuity-plus] auto checkpoint failed", agentId, errorText(error));
         }
       }
 
       if (stopped || !settings.enabled || settings.chain.length < 2) return;
       if (event.outcome.kind === "canceled") return;
-      if (state.isHandled(event.agent.id) || state.isInFlight(event.agent.id)) return;
+      if (state.isHandled(agentId) || state.isInFlight(agentId)) return;
 
-      const classification = classifyTurn(event.outcome, timeline, settings.triggers);
+      // Only the latest turn matters for classification.
+      const classification = classifyTurn(event.outcome, full ?? turn ?? [], settings.triggers);
       if (!classification) return;
-      if (!state.startInFlight(event.agent.id)) return;
+      if (!state.startInFlight(agentId)) return;
 
       console.log("[continuity-plus] failover triggered", {
-        agentId: event.agent.id,
+        agentId,
         provider: event.agent.provider,
         class: classification.class,
         evidence: classification.evidence,
       });
 
       try {
+        const timeline = full ?? (await loadTimeline(paseo, agentId)).items;
         const result = await runFailover(paseo, settings, state, {
           agent: event.agent,
           turnId: event.turnId,
@@ -188,6 +244,8 @@ export default function contribute(server: PluginServerContext) {
         ]);
         const health = sessionHealthFromTimeline(loaded, usage);
         state.recordSession(agentId, health);
+        // This baseline may already include a turn whose hook has not run yet; force a full re-read.
+        state.markMeasuredTurn(agentId, null);
         return health;
       } catch (error) {
         state.recordSessionFailure(agentId);

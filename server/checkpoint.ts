@@ -181,6 +181,22 @@ function parseMetaField(md: string, label: string): string {
   return match ? match[1]!.replace(/^`|`$/g, "").trim() : "";
 }
 
+/**
+ * Parsed index rows keyed by checkpoint file path, reused while the file's mtime and size are
+ * unchanged. Each rebuild still lists the directory and stats every file (cheap), so pruning and
+ * files written by other processes behave as before, but only new or changed files are read.
+ */
+const indexCache = new Map<string, { mtimeMs: number; size: number; entry: IndexEntry }>();
+const INDEX_CACHE_MAX = 2_000;
+
+/** Test hook: drops cached index rows. */
+export function clearCheckpointIndexCache(): void {
+  indexCache.clear();
+}
+
+/** Number of checkpoint files whose header was read during the last rebuild (for tests). */
+export let lastIndexHeaderReads = 0;
+
 async function rebuildLatestIndex(baseDir: string, checkpointsDir: string, nowMs: number): Promise<string> {
   const entries: IndexEntry[] = [];
   const dirInfo = await lstat(checkpointsDir).catch(() => null);
@@ -188,6 +204,8 @@ async function rebuildLatestIndex(baseDir: string, checkpointsDir: string, nowMs
     return join(baseDir, LATEST_FILE);
   }
   const names = await readdir(checkpointsDir).catch(() => [] as string[]);
+  const seen = new Set<string>();
+  lastIndexHeaderReads = 0;
 
   for (const name of names) {
     if (!name.endsWith(".md")) continue;
@@ -195,13 +213,22 @@ async function rebuildLatestIndex(baseDir: string, checkpointsDir: string, nowMs
     try {
       const info = await lstat(full);
       if (info.isSymbolicLink() || !info.isFile()) continue;
-      const head = (await readFile(full, "utf8")).slice(0, 2_048);
+      const cached = indexCache.get(full);
       if (nowMs - info.mtimeMs > PRUNE_AGE_MS) {
+        const head = (await readFile(full, "utf8")).slice(0, 2_048);
         if (head.startsWith("# Checkpoint:")) {
           await rm(full, { force: true }).catch(() => {});
         }
+        indexCache.delete(full);
         continue;
       }
+      seen.add(full);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        entries.push(cached.entry);
+        continue;
+      }
+      lastIndexHeaderReads += 1;
+      const head = (await readFile(full, "utf8")).slice(0, 2_048);
       const titleMatch = head.match(/^# Checkpoint: (.+)$/m);
       const agentId = parseMetaField(head, "Agent ID") || name.slice(0, -3);
       const provider = parseMetaField(head, "Provider") || "-";
@@ -209,7 +236,7 @@ async function rebuildLatestIndex(baseDir: string, checkpointsDir: string, nowMs
       const parsedMs = Date.parse(updatedAtIso);
       const turnCount = Number.parseInt(parseMetaField(head, "Turns"), 10) || 0;
       const outcomeKind = parseMetaField(head, "Last outcome") || "-";
-      entries.push({
+      const entry: IndexEntry = {
         agentId,
         updatedAtIso,
         updatedAtMs: Number.isFinite(parsedMs) ? parsedMs : info.mtimeMs,
@@ -218,10 +245,22 @@ async function rebuildLatestIndex(baseDir: string, checkpointsDir: string, nowMs
         turnCount,
         outcomeKind,
         checkpointRelPath: `${CHECKPOINTS_SUBDIR}/${name}`,
-      });
+      };
+      indexCache.set(full, { mtimeMs: info.mtimeMs, size: info.size, entry });
+      entries.push(entry);
     } catch {
       // Ignore transient unreadable checkpoint files.
     }
+  }
+
+  // Forget rows for files that disappeared from this directory, and cap the cache.
+  for (const key of indexCache.keys()) {
+    if (key.startsWith(checkpointsDir) && !seen.has(key)) indexCache.delete(key);
+  }
+  while (indexCache.size > INDEX_CACHE_MAX) {
+    const oldest = indexCache.keys().next().value;
+    if (oldest === undefined) break;
+    indexCache.delete(oldest);
   }
 
   entries.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
