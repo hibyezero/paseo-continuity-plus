@@ -73,6 +73,48 @@ describe("classifyTurn", () => {
     expect(result?.class).toBe("rate_limit");
   });
 
+  it("ignores a 400-character Chinese test summary on a completed turn", () => {
+    const report = "回归测试完成。".repeat(54) + "429 个用例已通过，剩余用例等待补齐输入。".padEnd(22, "。");
+    expect(report).toHaveLength(400);
+    expect(classifyTurn(completed, [user("run tests"), assistant(report)], ALL)).toBeNull();
+  });
+
+  it.each([
+    "529 tests passed.",
+    "Rate limit and quota checks passed.",
+    "529 tests passed. The rate limit and quota checks passed too.",
+    "配额测试通过。错误样例为「rate_limit_error: Too many requests」。",
+    "HTTP 429 Too Many Requests is the expected result in this test.",
+    "Claude AI usage limit reached|1759300000 was the fixture.",
+    "Individual quota reached. This is the expected fixture output.",
+    "> HTTP 529 Overloaded",
+    "`HTTP 429 Too Many Requests`",
+  ])("ignores completed assistant reports and quotations: %s", (report) => {
+    expect(
+      classifyTurn(completed, [user("run tests"), assistant(report)], { ...ALL, overloaded: true }),
+    ).toBeNull();
+  });
+
+  it.each([
+    ["HTTP 429 Too Many Requests", "rate_limit"],
+    ["HTTP 429", "rate_limit"],
+    ["rate_limit_exceeded", "rate_limit"],
+    ["You've hit your usage limit. Try again in 10 minutes.", "quota"],
+    ["[System Error] Codex error: The usage limit has been reached (stopReason=error, model=openai-codex/gpt-5.4)", "quota"],
+    ["HTTP 529 Overloaded", "overloaded"],
+    ["rate_limit_error: Too many requests", "rate_limit"],
+  ])("detects the standalone provider status %s", (status, expected) => {
+    expect(
+      classifyTurn(completed, [user("go"), assistant(status)], { ...ALL, overloaded: true })?.class,
+    ).toBe(expected);
+  });
+
+  it("detects structured error items on completed turns", () => {
+    expect(
+      classifyTurn(completed, [user("go"), { type: "error", message: "request failed with HTTP 429" }], ALL)?.class,
+    ).toBe("rate_limit");
+  });
+
   it("ignores long assistant text that merely discusses rate limits", () => {
     const essay = `Implemented the rate limit handler. ${"It returns 429 when the quota is exceeded. ".repeat(20)}`;
     expect(classifyTurn(completed, [user("add rate limiting"), assistant(essay)], ALL)).toBeNull();
@@ -102,7 +144,11 @@ describe("classifyTurn", () => {
 
   it("never fires on canceled turns", () => {
     expect(
-      classifyTurn({ kind: "canceled", reason: "usage limit reached" }, [user("x")], ALL),
+      classifyTurn(
+        { kind: "canceled", reason: "usage limit reached" },
+        [user("x"), { type: "error", message: "HTTP 429 Too Many Requests" }],
+        ALL,
+      ),
     ).toBeNull();
   });
 

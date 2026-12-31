@@ -1,5 +1,5 @@
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   failoverNowRpc,
   getFailoverStatusRpc,
@@ -36,6 +36,7 @@ import { ContinuityState } from "./server/state";
 import { isIgnoredInternalAgent } from "./server/summarize";
 
 type CooldownPersistence = Pick<CooldownStore, "load" | "save">;
+type PaseoApi = PluginHandlerContext["paseo"];
 
 export default function contribute(server: PluginServerContext) {
   return contributeWith(server, new CooldownStore());
@@ -47,6 +48,10 @@ export function contributeWith(server: PluginServerContext, cooldownStore: Coold
   const state = new ContinuityState();
   let settings: ContinuitySettings = DEFAULT_SETTINGS;
   let stopped = false;
+  // Paseo 0.23+ closes a handler's context.paseo as soon as the handler returns, so detached work
+  // must use the plugin-lifetime server.paseo (owned and closed by the host). Older hosts lack it
+  // and their context client was not scoped.
+  const longLived = (scoped: PaseoApi): PaseoApi => (server as { paseo?: PaseoApi }).paseo ?? scoped;
 
   // Provider cooldowns survive reloads so a long quota reset is not retried right after a restart.
   const restored = cooldownStore
@@ -77,7 +82,8 @@ export function contributeWith(server: PluginServerContext, cooldownStore: Coold
     }
   });
 
-  const removeTurnHook = server.addHook("agent.turn.after", async (event, { paseo }) => {
+  const removeTurnHook = server.addHook("agent.turn.after", async (event, context) => {
+    const paseo = longLived(context.paseo);
     if (stopped) return;
     if (isIgnoredInternalAgent(event.agent, state)) return;
     const isSubagent = event.agent.parentAgentId !== null;
@@ -290,10 +296,11 @@ export function contributeWith(server: PluginServerContext, cooldownStore: Coold
       const runSettings = settings;
       state.startManualJob(agentId);
       handedOff = true;
+      const background = longLived(paseo);
       void (async () => {
         try {
-          const timeline = await loadTimeline(paseo, agentId);
-          const result = await runFailover(paseo, runSettings, state, {
+          const timeline = await loadTimeline(background, agentId);
+          const result = await runFailover(background, runSettings, state, {
             agent: {
               id: agent.id,
               workspaceId: agent.workspaceId ?? null,

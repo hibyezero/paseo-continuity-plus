@@ -31,8 +31,18 @@ const RATE_LIMIT = [/\b429\b/, /rate[_ ]limit(?:ed|_error|_exceeded)?\b/i, /too 
 
 const OVERLOADED = [/overloaded(?:_error)?/i, /\b529\b/, /over capacity/i, /at capacity/i];
 
-/** Final assistant text is only trusted when it is a short status line, not a discussion. */
-const MAX_ASSISTANT_EVIDENCE_CHARS = 400;
+// Match the whole provider status when the timeline carries it as unstructured text.
+const STATUS_LINE = [
+  /^Claude AI usage limit reached(?:\|\d{10,13})?\.?$/i,
+  /^(?:\[System Error\] )?Codex error: The usage limit has been reached(?: \(stopReason=error, model=[\w./-]+\))?\.?$/i,
+  /^You['’]ve (?:hit|reached) your (?:usage |weekly |daily |monthly |session )?limit\.?(?: (?:Please )?try again in \d+(?:\.\d+)? (?:seconds?|minutes?|hours?|days?)\.?)?$/i,
+  /^(?:[?⚠]\uFE0F? )?Individual quota reached\.?(?: Please upgrade your subscription to increase your limits\.)?(?: Resets in (?:\d+[dhms])+\.?)?$/i,
+  /^(?:HTTP )?429[: ]+Too Many Requests\.?$/i,
+  /^(?:HTTP )?529[: ]+(?:Overloaded|Overloaded Error|Service Overloaded)\.?$/i,
+  /^HTTP (?:429|529)$/i,
+  /^rate_limit_(?:error|exceeded)(?:: Too Many Requests)?\.?$/i,
+  /^overloaded_error(?:: Overloaded)?\.?$/i,
+];
 
 export function classifyTurn(
   outcome: PluginTurnOutcome,
@@ -53,13 +63,17 @@ export function classifyTurn(
   for (const item of turn) {
     if (item.type === "error") {
       evidence.push(item.message);
-    } else if (item.type === "notification" && item.level !== "info") {
+    } else if (
+      item.type === "notification" &&
+      (item.level === "error" ||
+        (item.level !== "info" && STATUS_LINE.some((pattern) => pattern.test(item.message.trim()))))
+    ) {
       evidence.push(item.message);
     }
   }
 
   const assistant = lastAssistantText(turn);
-  if (assistant && assistant.length <= MAX_ASSISTANT_EVIDENCE_CHARS) {
+  if (STATUS_LINE.some((pattern) => pattern.test(assistant))) {
     evidence.push(assistant);
   }
 
